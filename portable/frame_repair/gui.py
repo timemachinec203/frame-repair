@@ -16,6 +16,7 @@ import codecs
 import os
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -172,6 +173,7 @@ class Job:
         self.engine: Engine | None = None
         self.pending_output: Path | None = None          # file being written right now
         self.cancel_requested = False
+        self.started: float | None = None                # monotonic time the render began
 
     @property
     def name(self) -> str:
@@ -188,6 +190,51 @@ class Job:
     @property
     def is_busy(self) -> bool:
         return self.status in (ANALYSIS_QUEUED, ANALYZING, QUEUED, RUNNING)
+
+
+# --------------------------------------------------------------------------- graphics memory
+
+RAMP_SECONDS = 45          # a new clip takes up to this long to reach its full memory use
+# Graphics memory kept free beyond the clips' own needs. Windows starts swapping GPU
+# memory between processes once it runs out, and then every clip slows down several
+# times over (measured: 2 clips at once 3x slower than one after another).
+HEADROOM_GB = 1.0
+
+
+def gpu_free_gb() -> float | None:
+    """Free memory on the Nvidia GPU (the one the engine uses), or None when unknown."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+        return float(r.stdout.split()[0]) / 1024
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+
+
+def clip_gpu_gb(job: Job) -> float:
+    """Graphics memory one clip needs at its peak: the engine plus its encoder.
+
+    Measured on an RTX 5070 Ti at 2560x1440, two clips at once: Smooth 60 ~4.7 GB,
+    Film look ~5.3 GB, Fix dropped frames ~3 GB. About 0.4 GB is fixed (CUDA) plus
+    the encoder (ProRes on the GPU ~0.85 GB, NVENC ~0.2 GB); the rest grows with the
+    frame size, more with motion blur (several moments per frame at once)."""
+    s = job.settings or RepairSettings()
+    a = job.analysis
+    megapixels = (a.width * a.height / 1e6) if a and a.width else 3.7
+    fixed = 0.4 + (0.85 if s.format == "prores" or (s.format == "auto" and job.path.suffix.lower() == ".mov")
+                   else 0.2)
+    if s.motion_blur:
+        per_mp = 1.2
+    elif s.effective_timing == "even":
+        per_mp = 1.0
+    else:
+        per_mp = 0.7
+    if s.quality == "hq" and s.motion_blur:
+        per_mp *= 1.3                      # blur normally runs at Balanced
+    return fixed + per_mp * megapixels
 
 
 def delete_soon(path: Path, tries: int = 20) -> None:
@@ -394,7 +441,7 @@ class ClipRow(QWidget):
             else:
                 coloured(self.status, colour)
         tags = {ADDED: "Not analyzed", ANALYSIS_QUEUED: "Waiting to analyze", ANALYZED: "Ready to process",
-                QUEUED: "Queued"}
+                QUEUED: "Waiting for graphics memory" if self.win.memory_wait else "Queued"}
         self.tag.setText(tags.get(j.status, ""))
         self.tag.setVisible(j.status in tags)
         self.show_btn.setVisible(j.status == DONE and j.output is not None)
@@ -504,8 +551,8 @@ class SettingsPanel(QScrollArea):
             self.format.addItem(FORMAT_LABELS[k], k)
         self.format.currentIndexChanged.connect(lambda: self._set(format=self.format.currentData()))
         self.at_once = QComboBox()
-        self.at_once.addItems(["1", "2", "3"])
-        self.at_once.currentIndexChanged.connect(lambda i: self._syncing or self.win.set_clips_at_once(i + 1))
+        self.at_once.addItems(["Auto", "1", "2", "3"])          # index = the setting; 0 = Auto
+        self.at_once.currentIndexChanged.connect(lambda i: self._syncing or self.win.set_clips_at_once(i))
         self.folder = ElidedLabel(Qt.TextElideMode.ElideMiddle)
         dimmed(self.folder, small=False)
         choose = QPushButton("Choose…")
@@ -624,12 +671,15 @@ class SettingsPanel(QScrollArea):
             self.look_footer.setText(" ".join(parts))
 
         self.format.setCurrentIndex(self.format.findData(s.format))
-        self.at_once.setCurrentIndex(self.win.clips_at_once - 1)
+        self.at_once.setCurrentIndex(self.win.clips_at_once)
         self.folder.set_full(s.output_folder or "Next to original")
         self.clear_folder.setVisible(s.output_folder is not None)
         self.out_footer.setText(f"Saved as “clip name [{s.file_tag}].mov”. Originals are never changed. Settings "
-                                "apply when you press Process; clips already queued keep theirs. Each clip at once "
-                                "uses about 2–4 GB of graphics memory.")
+                                "apply when you press Process; clips already queued keep theirs. Clips at once: "
+                                "Auto runs two Fix clips together (about 10% faster) and the other looks one at a "
+                                "time, since those keep the graphics card busy on their own. Any setting is a "
+                                "maximum: another clip starts only when graphics memory has room for it (at 1440p "
+                                "about 3 GB for Fix, 5 GB for Smooth 60, 5.5 GB for Film look).")
 
         self.threshold.setValue(s.threshold)
         self.max_gap.setValue(s.max_gap)
@@ -650,6 +700,11 @@ class MainWindow(QMainWindow):
         self.processing = 0
         self.analysis_running = False
         self.reserved: set[Path] = set()
+        self.memory_wait = False                       # a queued clip waits for graphics memory
+        self._memory_timer = QTimer(self)
+        self._memory_timer.setSingleShot(True)
+        self._memory_timer.setInterval(3000)
+        self._memory_timer.timeout.connect(self.pump)
 
         import json
         try:
@@ -663,7 +718,7 @@ class MainWindow(QMainWindow):
         self.preset_key = key
         self.settings = PRESET_BY_KEY[key].apply(s)
         n = int(self.store.value("clipsAtOnce", 0) or 0)
-        self.clips_at_once = min(max(n, 1), 3) if n else 2
+        self.clips_at_once = min(n, 3) if n > 0 else 0          # 0 = Auto (the default)
 
         self._build()
         self.resize(1180, 700)
@@ -972,15 +1027,49 @@ class MainWindow(QMainWindow):
         self.pump()
 
     def pump(self) -> None:
-        """Fill free processing slots from the queue, in list order."""
-        while self.processing < self.clips_at_once:
+        """Fill free processing slots from the queue, in list order. "Clips at once" is
+        a maximum: another clip starts only if graphics memory has room for it, since
+        a clip that doesn't fit spills into system memory and slows every clip down."""
+        self.memory_wait = False
+        while True:
             job = next((j for j in self.jobs if j.status == QUEUED), None)
-            if job is None:
+            if job is None or not self._slot_free(job):
+                break
+            if self.processing > 0 and not self._gpu_has_room(job):
+                self.memory_wait = True
+                if not self._memory_timer.isActive():
+                    self._memory_timer.start()     # look again in a few seconds
                 break
             self.processing += 1
             job.status = RUNNING
+            job.started = time.monotonic()
             self._render(job)
         self.refresh()
+
+    def _slot_free(self, job: Job) -> bool:
+        """Clips at once: 1-3 as chosen, or Auto (0). Measured on an RTX 5070 Ti at 1440p:
+        the looks that rebuild many frames keep the GPU busy, so a second clip only
+        competes with the first (6-7% slower than one after another); Fix dropped
+        frames is limited by decoding and encoding and gains ~10% from two at once."""
+        if self.clips_at_once:
+            return self.processing < self.clips_at_once
+        if self.processing == 0:
+            return True
+
+        def light(j: Job) -> bool:
+            return (j.settings or self.settings).effective_timing == "fill"
+        return (self.processing < 2 and light(job)
+                and all(light(j) for j in self.jobs if j.status == RUNNING))
+
+    def _gpu_has_room(self, job: Job) -> bool:
+        free = gpu_free_gb()
+        if free is None:
+            return True                            # not an Nvidia GPU, or unknown: trust the setting
+        # Clips started moments ago haven't taken their memory yet: count it as taken.
+        now = time.monotonic()
+        ramping = sum(clip_gpu_gb(j) for j in self.jobs
+                      if j.status == RUNNING and now - (j.started or 0) < RAMP_SECONDS)
+        return free - ramping >= clip_gpu_gb(job) + HEADROOM_GB
 
     def _render(self, job: Job) -> None:
         s = job.settings or self.settings

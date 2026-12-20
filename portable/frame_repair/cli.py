@@ -84,6 +84,9 @@ def parser() -> argparse.ArgumentParser:
                     help="Output frame rate, e.g. 60 or 59.94. Uses the retime engine: repeats are "
                          "removed, timing is evened out, and every output frame is placed on an even "
                          "grid at this rate. Length and audio are unchanged.")
+    ap.add_argument("--no-scan-cache", dest="scan_cache", action="store_false",
+                    help="Find the repeated frames again even if --dry-run (or an earlier run) already did for "
+                         "this file and threshold. Normally that result is reused, skipping a full read of the clip.")
     ap.add_argument("--machine-progress", action="store_true", help=argparse.SUPPRESS)
 
     g = ap.add_argument_group("hardware")

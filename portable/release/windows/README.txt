@@ -16,8 +16,10 @@ The app
   makes the shortcuts). Drop clips or a folder onto the window, select them, click
   Analyze (shows the game's real frame rate and the repeated frames), pick a look
   (Film look, Fix dropped frames only, Smooth 60 fps, or Manual), then Process.
-  Two clips are processed at once by default. Right-click a clip to open or show
-  the result; Stop deletes unfinished files.
+  Clips at once (Auto): two "Fix dropped frames" clips run together, the other
+  looks one at a time, and a clip only starts when the graphics card has memory
+  for it. Right-click a clip to open or show the result; Stop deletes unfinished
+  files.
 
 Without the app
   Drag one or more clips onto one of these:

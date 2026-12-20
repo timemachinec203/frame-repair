@@ -26,6 +26,58 @@ class RepairError(RuntimeError):
 AUTOTUNE_FRAMES = 2000
 
 
+class ScanCache:
+    """Which frames of a clip are real game frames, saved by --dry-run and by every
+    full pass, so later runs skip finding them again: the retime looks (film, 60 fps)
+    skip their whole first pass, fill skips the frame comparison. The app always
+    analyses before processing, so processing never decodes a clip twice for this.
+
+    Keyed by the file's path, size and modification time and by the threshold (the
+    only setting that changes the result); anything else is a miss."""
+
+    VERSION = 1
+    KEEP = 300                         # newest entries kept
+
+    def __init__(self, src: Path, threshold: float, enabled: bool = True) -> None:
+        self.enabled = enabled
+        st = src.stat()
+        self.ident = {"path": str(src.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                      "threshold": threshold, "version": self.VERSION}
+        import hashlib
+        import json
+        key = hashlib.sha1(json.dumps(self.ident, sort_keys=True).encode()).hexdigest()[:24]
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "frame-repair" / "scans"
+        self.dir, self.path = base, base / f"{key}.json"
+
+    def load(self) -> tuple[list[float], list[bool]] | None:
+        if not self.enabled or not self.path.exists():
+            return None
+        import json
+        try:
+            d = json.loads(self.path.read_text(encoding="utf-8"))
+            if d.get("ident") != self.ident or len(d["pts"]) != len(d["unique"]) or not d["pts"]:
+                return None
+            return [float(x) for x in d["pts"]], [c == "1" for c in d["unique"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def save(self, pts: list[float], unique: list[bool]) -> None:
+        if not self.enabled or not pts:
+            return
+        import json
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".part")
+            tmp.write_text(json.dumps({"ident": self.ident, "pts": [round(t, 6) for t in pts],
+                                       "unique": "".join("1" if u else "0" for u in unique)}), encoding="utf-8")
+            tmp.replace(self.path)
+            old = sorted(self.dir.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True)[self.KEEP:]
+            for f in old:
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass                       # a cache is never worth failing a run over
+
+
 def fmt_time(s: float) -> str:
     s = max(0.0, s)
     return f"{int(s) // 60}:{int(s) % 60:02d}.{int((s - math.floor(s)) * 1000):03d}"
@@ -85,6 +137,60 @@ class Clock:
                 print(f"  {k:<16} {v:7.2f} s")
 
 
+class LazyModel:
+    """Stands in for the RIFE model until it is first used, then waits for it to load."""
+
+    def __init__(self, ready) -> None:
+        self._ready, self._model = ready, None
+
+    def __getattr__(self, name):
+        if self._model is None:
+            self._model = self._ready()
+        return getattr(self._model, name)
+
+
+def fixable_runs(unique: list[bool], max_gap: int) -> int:
+    """Runs of repeats that fill mode would rebuild: at most max_gap long, with a real
+    frame on both sides."""
+    runs, run, seen_real = 0, 0, False
+    for u in unique:
+        if u:
+            if seen_real and 0 < run <= max_gap:
+                runs += 1
+            run, seen_real = 0, True
+        else:
+            run += 1
+    return runs
+
+
+class OrderedOutput:
+    """Hands frames to the encoder in order. Items are numpy frames or copies still
+    coming back from the GPU (HostCopy, one frame or a batch [N,H,W,3]); a GPU copy
+    is waited for only once `depth` newer items are queued behind it, by which time
+    the GPU is already busy with the next work instead of sitting idle."""
+
+    def __init__(self, write, depth: int = 2) -> None:
+        from collections import deque
+        self.items, self.write, self.depth = deque(), write, depth
+
+    def put(self, item) -> None:
+        self.items.append(item)
+        self._drain(self.depth)
+
+    def flush(self) -> None:
+        self._drain(0)
+
+    def _drain(self, keep: int) -> None:
+        while self.items and (len(self.items) > keep or isinstance(self.items[0], np.ndarray)):
+            it = self.items.popleft()
+            if isinstance(it, np.ndarray):
+                self.write(it)
+                continue
+            arr = it.wait()
+            for f in (arr if arr.ndim == 4 else (arr,)):
+                self.write(f)
+
+
 @dataclass
 class Stats:
     frames: int = 0
@@ -118,11 +224,13 @@ class Options:
     batch: int = 8
     hwaccel: bool = True
     tag: str | None = None
+    scan_cache: bool = True
 
 
 class Engine:
     def __init__(self, o: Options) -> None:
         self.o = o
+        self.cache: ScanCache | None = None
 
     # ------------------------------------------------------------------ main
 
@@ -138,6 +246,7 @@ class Engine:
               f"{fmt_time(p.duration)}  ~{p.est_frames} frames  {len(p.audio)} audio track(s)")
         if p.ten_bit:
             print("Note:   source is >8-bit. RIFE works in 8-bit, so the output is 8-bit (HDR, if any, becomes SDR).")
+        self.cache = ScanCache(src, o.threshold, enabled=o.scan_cache)
         if o.dry_run:
             self.analyse(p)
             return
@@ -172,45 +281,79 @@ class Engine:
             raise RepairError("ProRes needs a .mov output; use -o name.mov or --codec hevc.")
         use_retime = o.retime or o.fps is not None or o.shutter is not None
 
-        # Imported here so --help and --dry-run work without loading PyTorch.
-        from .model import Interpolator, device_label, pick_device
-        device = pick_device(o.device)
-        rife = Interpolator(device, tier=tier, precision=o.precision, weights=o.model, max_batch=o.batch)
-        prec = "fp16" if str(rife.dtype).endswith("float16") else "fp32"
-        if Clock.on:
-            Clock.sync = rife.sync
-
         plan: RetimePlan | None = None
         out_rate = p.rate
-        # Fill mode doesn't know in advance; typically ~10% of frames are repeats.
-        rife.autotune(p.est_frames // 10 >= AUTOTUNE_FRAMES)
+        cached = self.cache.load()
+
+        # PyTorch, the GPU and the model take seconds to start: load them in the
+        # background while the clip is read, and wait only when RIFE is first needed.
+        # Fill mode on a clip the analysis found nothing to fix in never loads them.
+        # (Imported here so --help and --dry-run work without loading PyTorch.)
+        loaded: dict = {}
+
+        def load_model() -> None:
+            try:
+                from .model import Interpolator, device_label, pick_device
+                device = pick_device(o.device)
+                loaded["rife"] = Interpolator(device, tier=tier, precision=o.precision, weights=o.model,
+                                              max_batch=o.batch)
+                loaded["label"] = device_label(device)
+            except BaseException as e:       # re-raised on the main thread
+                loaded["error"] = e
+        import threading
+        loader = threading.Thread(target=load_model, daemon=True)
+        if use_retime or not cached or fixable_runs(cached[1], o.max_gap):
+            loader.start()
+
+        def model_ready():
+            if loader.ident is None:         # skipped up front, needed after all
+                loader.start()
+            with Clock("model load wait"):
+                loader.join()
+            if "error" in loaded:
+                raise loaded["error"]
+            rife = loaded["rife"]
+            if Clock.on:
+                Clock.sync = rife.sync
+            if plan is not None:
+                rife.autotune(sum(1 for s in plan.steps if s[0] == "blend") >= AUTOTUNE_FRAMES)
+            else:   # fill: repeats are typically ~10% of frames
+                n = (len(cached[1]) - sum(cached[1])) if cached else p.est_frames // 10
+                rife.autotune(n >= AUTOTUNE_FRAMES)
+            prec = "fp16" if str(rife.dtype).endswith("float16") else "fp32"
+            print(f"RIFE:   {loaded['label']} {prec}")
+            return rife
+
         if use_retime:
-            print("Pass 1/2: finding real game frames ...")
-            with Clock("pass 1 scan"):
-                pts, unique = self.scan(p)
+            if cached:
+                print("Pass 1/2: using the earlier analysis of this clip")
+                pts, unique = cached
+            else:
+                print("Pass 1/2: finding real game frames ...")
+                with Clock("pass 1 scan"):
+                    pts, unique = self.scan(p)
             target = rate_for(o.fps) if o.fps is not None else (p.rate if o.shutter is not None else None)
             plan = build_retime_plan(pts, unique, max_gap=o.max_gap, smooth=o.smooth, out_rate=target,
                                      shutter=o.shutter, samples=o.samples)
             print(plan.summary)
-            rife.autotune(sum(1 for s in plan.steps if s[0] == "blend") >= AUTOTUNE_FRAMES)
             if target is not None:
                 out_rate = target
             print("Pass 2/2: rebuilding frames ...")
 
-        enc = Encoder(p, out, out_rate, codec, o.bitrate, o.encoder)
+        enc = Encoder(p, out, out_rate, codec, o.bitrate, o.encoder)   # while the model loads
         colour = "BT.601" if p.matrix == "bt601" else "BT.709"
         extra = (", retime" if use_retime else "") + (f", {o.fps:g} fps" if o.fps is not None else "")
         print(f"Output: {out.name}  ({codec} {colour}, RIFE {tier}, threshold {o.threshold:g}, "
               f"max gap {o.max_gap}{extra})")
-        print(f"Using:  {device_label(device)} {prec}, encoder {enc.encoder}")
+        print(f"Using:  encoder {enc.encoder}")
         if enc.note:
             print(f"Note:   {enc.note}")
         started = time.monotonic()
         try:
             if plan is not None:
-                st = self.process_retime(p, plan, rife, enc)
+                st = self.process_retime(p, plan, model_ready(), enc)
             else:
-                st = self.process_fill(p, rife, enc)
+                st = self.process_fill(p, LazyModel(model_ready), enc, cached)
             with Clock("encode finish"):
                 enc.close()
         except BaseException:
@@ -242,31 +385,44 @@ class Engine:
 
     # ------------------------------------------------------------------ fill
 
-    def process_fill(self, p: Probe, rife, enc: Encoder) -> Stats:
+    def process_fill(self, p: Probe, rife, enc: Encoder, cached=None) -> Stats:
         """Replace each short run of repeats with RIFE frames between the last real
-        frame and the next one. Frame count and timing are unchanged."""
+        frame and the next one. Frame count and timing are unchanged. With an earlier
+        analysis of the clip (cached), frames aren't compared again."""
         o, st = self.o, Stats()
         differ = Differ(p.width, p.height)
+        known = cached[1] if cached else []
+        seen_pts: list[float] = []     # for the cache, when this run did the comparing
+        seen_unique: list[bool] = []
         progress = Progress("render")
         anchor = None                  # (index, pts, frame) of the last real frame
         pending: list[float] = []      # times of repeats after the anchor
 
-        def emit(f: np.ndarray) -> None:
+        def write(f: np.ndarray) -> None:
             with Clock("encode"):
                 enc.write(f)
             st.frames += 1
+
+        out = OrderedOutput(write)
+        emit = out.put
 
         dec = Decoder(p, hwaccel=o.hwaccel)
         try:
             for i, t, frame in dec:
                 progress.tick(st.frames + len(pending), p.est_frames, f"fixed {st.fixed_frames}")
+                seen_pts.append(t)
                 if anchor is None:
+                    seen_unique.append(True)
                     emit(frame)
                     anchor = (i, t, frame)
                     continue
-                with Clock("detect"):
-                    d = differ(anchor[2], frame)
-                if d < o.threshold:
+                if i < len(known):
+                    repeat = not known[i]
+                else:
+                    with Clock("detect"):
+                        repeat = differ(anchor[2], frame) < o.threshold
+                seen_unique.append(not repeat)
+                if repeat:
                     pending.append(t)
                     continue
                 if pending:
@@ -274,9 +430,7 @@ class Engine:
                         span = t - anchor[1]
                         steps = [(pt - anchor[1]) / span for pt in pending]
                         with Clock("rife"):
-                            frames = rife.to_host(rife.interpolate(anchor[0], anchor[2], i, frame, steps))
-                        for f in frames:
-                            emit(f)
+                            emit(rife.to_host_async(rife.interpolate(anchor[0], anchor[2], i, frame, steps)))
                         st.fixed_frames += len(pending)
                         st.fixed_runs += 1
                     else:
@@ -292,7 +446,10 @@ class Engine:
             for _ in pending:
                 emit(anchor[2])
             st.trailing = len(pending)
+        out.flush()
         progress.done()
+        if not cached:
+            self.cache.save(seen_pts, seen_unique)
         return st
 
     # ------------------------------------------------------------------ retime
@@ -317,6 +474,7 @@ class Engine:
         finally:
             dec.close()
         progress.done()
+        self.cache.save(pts, unique)
         return pts, unique
 
     def process_retime(self, p: Probe, plan: RetimePlan, rife, enc: Encoder) -> Stats:
@@ -339,11 +497,13 @@ class Engine:
                 enc.write(f)
             st.frames += 1
 
+        out = OrderedOutput(write)
+
         def deliver(frame) -> None:
             """frame: numpy (a real frame) or a device tensor (RIFE output)."""
             nonlocal acc, in_acc
             if plan.group == 1:
-                write(frame if isinstance(frame, np.ndarray) else rife.to_host(frame))
+                out.put(frame if isinstance(frame, np.ndarray) else rife.to_host_async(frame))
                 return
             with Clock("blur average"):
                 t = rife.upload(frame) if isinstance(frame, np.ndarray) else frame
@@ -352,9 +512,9 @@ class Engine:
                 if in_acc < plan.group:
                     return
                 n = plan.group
-                out = rife.to_host(torch.div(acc + n // 2, n, rounding_mode="floor").to(torch.uint8))
+                done = rife.to_host_async(torch.div(acc + n // 2, n, rounding_mode="floor").to(torch.uint8))
                 acc, in_acc = None, 0
-            write(out)
+            out.put(done)
 
         def needs(s) -> int:
             return s[1] + 1 if s[0] == "blend" else s[1]
@@ -374,8 +534,11 @@ class Engine:
                         nxt += 1
                     with Clock("rife"):
                         frames = rife.interpolate(k, store[k], k + 1, store[k + 1], ts)
-                    for f in frames:
-                        deliver(f)
+                    if plan.group == 1:
+                        out.put(rife.to_host_async(frames))      # the whole batch in one copy
+                    else:
+                        for f in frames:
+                            deliver(f)
                     st.fixed_frames += len(ts)
                 if nxt < len(steps):
                     keep = steps[nxt][1]
@@ -395,6 +558,7 @@ class Engine:
         finally:
             dec.close()
         emit_ready()
+        out.flush()
         progress.done()
         if nxt != len(steps):
             raise RepairError(f"Second read returned a different frame sequence "
@@ -412,18 +576,23 @@ class Engine:
         anchor = None
         run_start, run_len, n = 0.0, 0, 0
         unique_per_sec: dict[int, int] = {}
+        pts: list[float] = []                  # saved for processing to reuse (ScanCache)
+        unique: list[bool] = []
         progress = Progress("analyse")
         dec = Decoder(p, hwaccel=o.hwaccel)
         try:
             for _, t, frame in dec:
                 n += 1
                 progress.tick(n, p.est_frames, f"runs {len(runs)}")
+                pts.append(t)
                 if anchor is None:
                     anchor = frame
+                    unique.append(True)
                     unique_per_sec[int(t)] = unique_per_sec.get(int(t), 0) + 1
                     continue
                 d = differ(anchor, frame)
                 hist[next((i for i, e in enumerate(edges) if d < e), len(edges))] += 1
+                unique.append(d >= o.threshold)
                 if d < o.threshold:
                     if run_len == 0:
                         run_start = t
@@ -439,6 +608,7 @@ class Engine:
         if run_len > 0:
             runs.append((run_start, run_len))
         progress.done()
+        self.cache.save(pts, unique)
 
         print("\nFrame-to-frame difference (worst cell, 0-255) — duplicates sit near 0:")
         lo, total = 0.0, max(1, sum(hist))

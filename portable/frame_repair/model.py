@@ -224,6 +224,18 @@ def device_label(dev: torch.device) -> str:
     return f"CPU ({torch.get_num_threads()} threads)"
 
 
+class HostCopy:
+    """A device-to-host copy in flight (Interpolator.to_host_async)."""
+
+    def __init__(self, out: torch.Tensor, done) -> None:
+        self.out, self.done = out, done
+
+    def wait(self) -> np.ndarray:
+        if self.done is not None:
+            self.done.synchronize()
+        return self.out.numpy()
+
+
 class Interpolator:
     """Generates in-between frames. Each real frame's encoder features are cached, so
     consecutive pairs reuse them, and all timesteps of a pair run as one batch."""
@@ -261,7 +273,7 @@ class Interpolator:
         if hit is not None:
             return hit
         h, w = frame.shape[:2]
-        t = torch.from_numpy(frame).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+        t = self._to_device(frame).permute(2, 0, 1).unsqueeze(0)
         t = t.to(self.dtype) / 255.0
         ph, pw = (self.pad - h % self.pad) % self.pad, (self.pad - w % self.pad) % self.pad
         if ph or pw:
@@ -302,9 +314,30 @@ class Interpolator:
         out.copy_(t)
         return out.numpy()
 
+    def to_host_async(self, t: torch.Tensor) -> "HostCopy":
+        """Starts copying a device tensor to the host and returns at once; .wait() gives
+        the numpy array. The GPU keeps working on what is queued after it, instead of
+        idling while each result is copied out (~1/4 of RIFE's time at 1440p)."""
+        if self.device.type != "cuda":
+            return HostCopy(t.cpu(), None)
+        out = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        out.copy_(t, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record()
+        return HostCopy(out, done)
+
+    def _to_device(self, frame: np.ndarray) -> torch.Tensor:
+        """A uint8 frame on the device. On CUDA it goes through pinned memory, so the
+        upload is queued behind the GPU's current work rather than stalling it."""
+        if self.device.type != "cuda":
+            return torch.from_numpy(frame).to(self.device)
+        staged = torch.empty(frame.shape, dtype=torch.uint8, pin_memory=True)
+        np.copyto(staged.numpy(), frame)
+        return staged.to(self.device, non_blocking=True)
+
     def upload(self, frame: np.ndarray) -> torch.Tensor:
         """A uint8 HxWx3 frame as a tensor on the device (for motion-blur averaging)."""
-        return torch.from_numpy(frame).to(self.device, non_blocking=True)
+        return self._to_device(frame)
 
     def sync(self) -> None:
         """Waits for queued GPU work (only used for RIFE_REPAIR_TIMING)."""

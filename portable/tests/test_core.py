@@ -102,6 +102,79 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(grid(0.0, 4.0, Fraction(24))), 96)
 
 
+class ScanCacheTests(unittest.TestCase):
+    def setUp(self):
+        import os, tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = os.environ.get("XDG_CACHE_HOME")
+        os.environ["XDG_CACHE_HOME"] = self.tmp.name
+        from pathlib import Path
+        self.clip = Path(self.tmp.name) / "clip.mkv"
+        self.clip.write_bytes(b"video")
+
+    def tearDown(self):
+        import os
+        if self.old is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = self.old
+        self.tmp.cleanup()
+
+    def test_round_trip_and_misses(self):
+        import os
+        from frame_repair.engine import ScanCache
+        pts, unique = [0.0, 1 / 60, 2 / 60], [True, False, True]
+        ScanCache(self.clip, 1.5).save(pts, unique)
+        got = ScanCache(self.clip, 1.5).load()
+        self.assertEqual(got[1], unique)
+        self.assertEqual([round(t, 6) for t in got[0]], [round(t, 6) for t in pts])
+        self.assertIsNone(ScanCache(self.clip, 2.0).load(), "another threshold must miss")
+        self.assertIsNone(ScanCache(self.clip, 1.5, enabled=False).load())
+        self.clip.write_bytes(b"edited video")                  # size changes
+        os.utime(self.clip, ns=(1, 1))
+        self.assertIsNone(ScanCache(self.clip, 1.5).load(), "a changed file must miss")
+
+    def test_damaged_entry_is_ignored(self):
+        from frame_repair.engine import ScanCache
+        c = ScanCache(self.clip, 1.5)
+        c.save([0.0], [True])
+        c.path.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(ScanCache(self.clip, 1.5).load())
+
+
+class FixableRunTests(unittest.TestCase):
+    def test_counts_only_runs_fill_would_rebuild(self):
+        from frame_repair.engine import fixable_runs
+        T, F = True, False
+        self.assertEqual(fixable_runs([T, T, T], 4), 0)                       # nothing repeated
+        self.assertEqual(fixable_runs([T, F, T, F, F, T], 4), 2)
+        self.assertEqual(fixable_runs([T, F, F, F, F, F, T], 4), 0)           # a freeze, left alone
+        self.assertEqual(fixable_runs([T, T, F, F], 4), 0)                    # trailing: no next frame
+
+
+class OrderedOutputTests(unittest.TestCase):
+    def test_keeps_order_and_waits_late(self):
+        from frame_repair.engine import OrderedOutput
+        written, waits = [], []
+
+        class Copy:                    # stands in for a GPU copy in flight
+            def __init__(self, arr):
+                self.arr = arr
+
+            def wait(self):
+                waits.append(int(self.arr.flat[0]))
+                return self.arr
+        frame = lambda v: np.full((2, 2, 3), v, np.uint8)
+        out = OrderedOutput(lambda f: written.append(int(f.flat[0])), depth=2)
+        out.put(frame(1))
+        out.put(Copy(np.stack([frame(2), frame(3)])))           # a batch of two
+        self.assertEqual(waits, [], "a GPU copy must not be waited for right away")
+        out.put(frame(4))
+        out.put(Copy(frame(5)))
+        out.flush()
+        self.assertEqual(written, [1, 2, 3, 4, 5])
+
+
 class RateTests(unittest.TestCase):
     def test_rates(self):
         self.assertEqual(rate_for(60), Fraction(60))

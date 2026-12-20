@@ -36,7 +36,12 @@ The same window as the Mac app ([frame_repair/gui.py](frame_repair/gui.py), Qt v
    for every control), then **Process**.
 
 Results are saved next to the original (or in a chosen folder) with the Mac app's names.
-Two clips run at once by default: 14% faster than one after another on an RTX 5070 Ti.
+Processing reuses what Analyze found, so a clip is never searched for repeats twice.
+**Clips at once** defaults to Auto: two Fix clips together (~10% faster on an RTX 5070 Ti,
+where it is limited by decoding and encoding), the other looks one at a time (they keep
+the GPU busy alone; a second clip made them 6–7% slower). Any setting is a maximum: a
+clip starts only when graphics memory has room for it, because once it runs out Windows
+swaps GPU memory between processes and everything slows down about 3x.
 Right-click a clip to open or show the original or the result, see the log, or process it
 again. **Stop** ends the engine and its ffmpeg processes and deletes unfinished files.
 
@@ -105,10 +110,11 @@ overwriting):
 | `--preset fix` | replaces only the repeated frames | `clip [fixed].mov` |
 | `--preset smooth60` | even timing on a 60 fps grid, ProRes | `clip [60fps].mov` |
 
-The startup lines say which GPU and video encoder it picked:
+The output says which video encoder and GPU it picked:
 
 ```
-Using:  Nvidia CUDA: <your GPU> fp16, encoder hevc_nvenc
+Using:  encoder hevc_nvenc
+RIFE:   Nvidia CUDA: <your GPU> fp16
 ```
 
 Hardware options:
@@ -139,6 +145,11 @@ prints how long each stage took.
   To pick the Vulkan GPU, set `FRAME_REPAIR_VULKAN_DEVICE` to its index or part of its name.
 - cuDNN autotuning (a few seconds up front, ~7% faster RIFE after) is only turned on for
   jobs with 2000 or more RIFE frames.
+- `--dry-run` (and every full pass) saves which frames are real, keyed by the file's path,
+  size, modification time and the threshold, in `~/.cache/frame-repair/scans`. A later run
+  on the same file reuses it: the retime looks skip their first pass, fill mode skips
+  comparing frames, and fill mode doesn't even load PyTorch when there is nothing to fix.
+  `--no-scan-cache` ignores it.
 
 ## Tested so far
 
@@ -156,6 +167,17 @@ prints how long each stage took.
 
   (Retime presets: pass 1 scan + rendering.) The RIFE changes give bit-identical frames
   to the earlier code; differences between runs (~72 dB) come from cuDNN, as before.
+
+  Since 1.1.0, the app's whole flow (Analyze, then Process) on a 20 s 1440p60 clip:
+
+  | | Fix dropped frames | Smooth 60 fps | Film look |
+  |---|---|---|---|
+  | 1.1.0 | 19.9 s | 48.5 s | 49.6 s |
+  | Now | 17.7 s | 38.4 s | 39.5 s |
+
+  From reusing the analysis, loading PyTorch while the clip is read, and overlapping
+  frame copies with the GPU's work. Fix and Smooth 60 give identical frames to 1.1.0;
+  Film look differs only by cuDNN/ProRes noise (63 dB).
 - Not yet run on AMD or Intel GPUs, or on Linux. Those code paths are standard PyTorch
   and ffmpeg, but treat the first runs there as a test.
 
