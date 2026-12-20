@@ -692,7 +692,7 @@ class SettingsPanel(QScrollArea):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Frame Repair")
+        self.setWindowTitle(f"Frame Repair {__version__}")
         self.setAcceptDrops(True)
         self.store = QSettings("FrameRepair", "Frame Repair")
         self.jobs: list[Job] = []
@@ -831,9 +831,12 @@ class MainWindow(QMainWindow):
 
         self.counts = QLabel()
         self.hint = dimmed(QLabel(), small=False)
+        self.version = dimmed(QLabel(f"Version {__version__}"), alpha=110)
+        self.version.setToolTip(f"Frame Repair {__version__} for Windows and Linux")
         sb = QStatusBar()
         sb.addWidget(self.counts)
         sb.addPermanentWidget(self.hint)
+        sb.addPermanentWidget(self.version)
         self.setStatusBar(sb)
         sel_all = QAction(self)
         sel_all.setShortcut(QKeySequence.StandardKey.SelectAll)

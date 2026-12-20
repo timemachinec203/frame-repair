@@ -108,6 +108,11 @@ class MemorySchedulingTests(unittest.TestCase):
         w.start_processing(list(w.jobs))
         self.assertEqual([j.status for j in w.jobs], [gui.RUNNING, gui.RUNNING, gui.QUEUED])
 
+    def test_shows_its_version(self):
+        from frame_repair import __version__
+        self.assertIn(__version__, self.win.windowTitle())
+        self.assertIn(__version__, self.win.version.text())
+
     def test_no_nvidia_gpu_trusts_the_setting(self):
         gui.gpu_free_gb = lambda: None
         w = self.win
